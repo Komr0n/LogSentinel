@@ -6,7 +6,10 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
+import traceback
+from datetime import datetime, timezone
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -16,6 +19,18 @@ from .store import Store
 APP_DIR = Path(__file__).resolve().parents[1]
 ROOT_DIR = APP_DIR.parent
 ELEVATION_STATUS = ""
+
+
+def _startup_log_path() -> Path:
+    return Path(tempfile.gettempdir()) / "LogSentinel-gui-startup.log"
+
+
+def _log_startup(message: str) -> None:
+    try:
+        with _startup_log_path().open("a", encoding="utf-8") as log:
+            log.write(f"{datetime.now(timezone.utc).isoformat()} {message}\n")
+    except OSError:
+        pass
 
 
 def available_sources(platform: str | None = None) -> list[tuple[str, str]]:
@@ -44,6 +59,17 @@ def request_windows_elevation() -> bool:
     """Relaunch the GUI with the normal UAC consent prompt; never bypass UAC."""
     global ELEVATION_STATUS
     if sys.platform != "win32" or is_windows_admin(): return False
+    # Resolve relative PYTHONPATH values (for example, `app`) before handing
+    # control to the elevated process. Its working directory can differ.
+    old_pythonpath = os.environ.get("PYTHONPATH", "")
+    paths = [str(APP_DIR)]
+    for entry in old_pythonpath.split(os.pathsep):
+        if entry:
+            resolved = str(Path(entry).resolve())
+            if resolved not in paths:
+                paths.append(resolved)
+    os.environ["PYTHONPATH"] = os.pathsep.join(paths)
+    _log_startup(f"Requesting UAC; executable={sys.executable}; cwd={ROOT_DIR}; PYTHONPATH={os.environ['PYTHONPATH']}")
     params=subprocess.list2cmdline(["-m","logsentinel.gui",*sys.argv[1:]])
     try:
         executable=Path(sys.executable)
@@ -56,10 +82,13 @@ def request_windows_elevation() -> bool:
         code=int(result or 0)
         if code>32:
             ELEVATION_STATUS="UAC запрос принят; запускается повышенная копия."
+            _log_startup(f"ShellExecuteW accepted elevated launch (code {code}).")
             return True
         ELEVATION_STATUS=f"Windows не подтвердил повышение прав (код {code})."
+        _log_startup(ELEVATION_STATUS)
     except (AttributeError, OSError, TypeError, ValueError) as exc:
         ELEVATION_STATUS=f"Не удалось запросить UAC: {exc}"
+        _log_startup(f"Elevation error: {traceback.format_exc()}")
     return False
 
 
@@ -212,9 +241,22 @@ class LogSentinelWindow:
 
 
 def main():
+    _log_startup(f"Starting GUI; platform={sys.platform}; executable={sys.executable}; cwd={Path.cwd()}; admin={is_windows_admin()}")
     if sys.platform=="win32" and not is_windows_admin():
         if request_windows_elevation(): return 0
-    root=tk.Tk(); LogSentinelWindow(root)
+    try:
+        root=tk.Tk(); LogSentinelWindow(root)
+        _log_startup("Tk window initialized successfully.")
+    except Exception:
+        details=traceback.format_exc()
+        _log_startup(f"GUI startup exception:\n{details}")
+        try:
+            fallback=tk.Tk(); fallback.withdraw()
+            messagebox.showerror("LogSentinel не запустился",f"{details}\n\nЖурнал запуска: {_startup_log_path()}",parent=fallback)
+            fallback.destroy()
+        except Exception:
+            pass
+        return 1
     if sys.platform=="win32" and not is_windows_admin():
         detail=ELEVATION_STATUS or "Запустите приложение с подтверждением UAC."
         warning=f"{detail}\n\nАнализ файлов доступен; чтение Windows Security потребует запуска с правами администратора."
