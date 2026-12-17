@@ -6,6 +6,7 @@ import hashlib
 import json
 import ipaddress
 import re
+import csv
 from typing import Iterator
 
 MAX_LINE_LENGTH = 16_384
@@ -16,6 +17,8 @@ _INVALID = re.compile(r"Invalid user (?P<user>\S+) from (?P<ip>\S+)")
 _SUDO = re.compile(r"(?P<user>\S+)\s*:\s*.*COMMAND=(?P<command>.*)")
 _SECRET = re.compile(r"(?i)\b(password|passwd|token|secret|api[_-]?key|authorization)\s*([=:])\s*([^\s;,]+)")
 _SECURITY_CHANGE = re.compile(r"(?i)(CONFIG_CHANGE|security (?:configuration|policy) (?:changed|modified)|sshd_config|/etc/pam\.d/)")
+_WIN_IP = re.compile(r"(?im)^\s*Source Network Address:\s*(\S+)")
+_WIN_ACCOUNT = re.compile(r"(?im)^\s*Account Name:\s*(\S+)")
 _MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
 
 @dataclass(frozen=True)
@@ -82,7 +85,49 @@ def parse_jsonl_line(line: str) -> Event | None:
         return Event(uid[:128],stamp,source,event_type,username[:256] if username else None,ip,host[:256] if host else None,message,str(row.get("severity","info")).lower()[:16])
     except (KeyError,TypeError,ValueError,json.JSONDecodeError): return None
 
+def parse_windows_csv_row(row: dict[str,str]) -> Event | None:
+    normalized={str(k or "").strip().lstrip("\ufeff").lower():str(v or "").strip() for k,v in row.items() if k}
+    try: code=int(normalized.get("eventid") or normalized.get("id") or 0)
+    except ValueError: return None
+    if code not in (4624,4625): return None
+    raw_stamp=normalized.get("timecreated") or normalized.get("timecreatedutc") or normalized.get("time")
+    if not raw_stamp: return None
+    stamp=None
+    try: stamp=datetime.fromisoformat(raw_stamp.replace("Z","+00:00"))
+    except ValueError:
+        for fmt in ("%m/%d/%Y %I:%M:%S %p","%d/%m/%Y %H:%M:%S","%Y-%m-%d %H:%M:%S"):
+            try: stamp=datetime.strptime(raw_stamp,fmt); break
+            except ValueError: pass
+    if stamp is None: return None
+    stamp=stamp.astimezone(timezone.utc).isoformat().replace("+00:00","Z")
+    message=normalized.get("message","")
+    username=normalized.get("targetusername") or normalized.get("username")
+    source_ip=normalized.get("ipaddress") or normalized.get("sourceip")
+    if not username and message:
+        accounts=_WIN_ACCOUNT.findall(message)
+        username=accounts[-1] if accounts else None
+    if not source_ip and message:
+        match=_WIN_IP.search(message); source_ip=match.group(1) if match else None
+    if username in ("-","N/A"): username=None
+    if source_ip in ("-","N/A"): source_ip=None
+    if source_ip:
+        try: source_ip=str(ipaddress.ip_address(source_ip))
+        except ValueError: source_ip=None
+    kind="authentication_failure" if code==4625 else "authentication_success"
+    host=normalized.get("machine name") or normalized.get("machine") or normalized.get("computer") or None
+    record_id=normalized.get("recordid") or ""
+    uid=hashlib.sha256(f"windows-csv|{record_id}|{stamp}|{code}|{username}|{source_ip}".encode()).hexdigest()
+    return Event(uid,stamp,"windows_security",kind,username,source_ip,host,f"Windows Security event {code}","warning" if code==4625 else "info")
+
 def read_events(path: str) -> Iterator[tuple[int, Event | None]]:
+    if path.lower().endswith(".csv"):
+        with open(path,"r",encoding="utf-8-sig",errors="replace",newline="") as stream:
+            for n,row in enumerate(csv.DictReader(stream),2):
+                try: code=int(str(row.get("EventID") or row.get("Id") or "0").strip())
+                except (ValueError,AttributeError): code=0
+                if code not in (0,4624,4625): continue
+                yield n,parse_windows_csv_row(row)
+        return
     parser=parse_jsonl_line if path.lower().endswith((".jsonl",".ndjson")) else parse_line
     with open(path, "r", encoding="utf-8", errors="replace") as stream:
         for n, line in enumerate(stream, 1): yield n, parser(line)
