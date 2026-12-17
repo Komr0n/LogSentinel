@@ -1,0 +1,4 @@
+[auth]
+# Initial heuristic values. Tune to the environment; matches are signals, not proof.
+threshold = 5
+window_seconds = 300

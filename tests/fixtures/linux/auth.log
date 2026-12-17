@@ -1,0 +1,7 @@
+Dec 15 10:00:00 demo sshd[101]: Failed password for admin from 192.0.2.50 port 1001 ssh2
+Dec 15 10:00:30 demo sshd[102]: Failed password for admin from 192.0.2.50 port 1002 ssh2
+Dec 15 10:01:00 demo sshd[103]: Failed password for admin from 192.0.2.50 port 1003 ssh2
+Dec 15 10:01:30 demo sshd[104]: Failed password for admin from 192.0.2.50 port 1004 ssh2
+Dec 15 10:02:00 demo sshd[105]: Failed password for admin from 192.0.2.50 port 1005 ssh2
+Dec 15 10:02:30 demo sshd[106]: Accepted publickey for admin from 192.0.2.50 port 1006 ssh2
+Dec 15 10:05:00 demo sudo[200]: alice : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/id

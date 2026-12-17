@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logsentinel"
+version = "0.1.0"
+description = "Local security log analyzer"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+logsentinel = "logsentinel.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "app"}
+
+[tool.setuptools.packages.find]
+where = ["app"]
