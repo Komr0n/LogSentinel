@@ -12,6 +12,9 @@ dependencies = []
 [project.scripts]
 logsentinel = "logsentinel.cli:main"
 
+[project.gui-scripts]
+logsentinel-gui = "logsentinel.gui:main"
+
 [tool.setuptools]
 package-dir = {"" = "app"}
 

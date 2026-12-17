@@ -11,6 +11,7 @@ from logsentinel.store import Store
 from logsentinel.cli import _process_batch
 from logsentinel.windows_collector import collect_windows_security, collect_windows_system
 from logsentinel.collectors import parse_journal_record
+from logsentinel.gui import available_sources
 
 class ParserTests(unittest.TestCase):
     def test_failure_is_normalized_and_ip_validated(self):
@@ -93,6 +94,15 @@ class JournalAdapterTests(unittest.TestCase):
         self.assertEqual(event.source,"linux_journal")
         self.assertEqual(event.event_type,"authentication_failure")
         self.assertEqual(event.source_ip,"192.0.2.4")
+
+class GuiPlatformTests(unittest.TestCase):
+    def test_sources_are_scoped_to_operating_system(self):
+        windows=[source for _,source in available_sources("win32")]
+        linux=[source for _,source in available_sources("linux")]
+        self.assertIn("windows-security",windows); self.assertIn("windows-system",windows)
+        self.assertTrue(all(source.startswith("windows-") for source in windows))
+        self.assertIn("linux-auth",linux); self.assertIn("linux-journal",linux)
+        self.assertTrue(all(source.startswith("linux-") for source in linux))
 
 class StoreTests(unittest.TestCase):
     def test_event_import_is_idempotent(self):

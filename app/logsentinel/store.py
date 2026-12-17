@@ -56,4 +56,12 @@ class Store:
             result.append(item)
         return result
     def stats(self): return {"events":self.db.execute("SELECT count(*) FROM events").fetchone()[0],"alerts":self.db.execute("SELECT count(*) FROM alerts").fetchone()[0],"by_type":dict(self.db.execute("SELECT event_type,count(*) FROM events GROUP BY event_type").fetchall())}
+    def recent_alerts(self, limit=200):
+        return [dict(row) for row in self.db.execute("""
+        SELECT a.alert_uid,a.rule_id,a.title,a.severity,a.confidence,a.description,a.created_at,a.status,
+               group_concat(DISTINCT e.username) AS usernames,group_concat(DISTINCT e.source_ip) AS source_ips
+        FROM alerts a LEFT JOIN alert_events ae ON ae.alert_uid=a.alert_uid
+        LEFT JOIN events e ON e.event_uid=ae.event_uid
+        GROUP BY a.alert_uid ORDER BY a.created_at DESC LIMIT ?
+        """,(max(1,min(int(limit),1000)),))]
     def close(self): self.db.close()
