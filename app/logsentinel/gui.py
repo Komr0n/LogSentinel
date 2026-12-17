@@ -19,6 +19,34 @@ from .store import Store
 APP_DIR = Path(__file__).resolve().parents[1]
 ROOT_DIR = APP_DIR.parent
 ELEVATION_STATUS = ""
+ELEVATED_BOOTSTRAP = r'''
+import datetime, pathlib, runpy, sys, tempfile, traceback
+log_path = pathlib.Path(tempfile.gettempdir()) / "LogSentinel-gui-startup.log"
+def log(message):
+    try:
+        with log_path.open("a", encoding="utf-8") as stream:
+            stream.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {message}\n")
+    except OSError:
+        pass
+log(f"Elevated bootstrap entered; executable={sys.executable}; cwd={pathlib.Path.cwd()}; argv={sys.argv!r}")
+sys.argv = ["logsentinel.gui", *sys.argv[1:]]
+try:
+    runpy.run_module("logsentinel.gui", run_name="__main__")
+except SystemExit:
+    raise
+except BaseException:
+    details = traceback.format_exc()
+    log(f"Elevated bootstrap exception:\n{details}")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        window = tk.Tk()
+        window.withdraw()
+        messagebox.showerror("LogSentinel не запустился", f"{details}\n\nЖурнал: {log_path}", parent=window)
+        window.destroy()
+    except BaseException:
+        log(f"Could not display startup error dialog:\n{traceback.format_exc()}")
+'''
 
 
 def _startup_log_path() -> Path:
@@ -70,11 +98,12 @@ def request_windows_elevation() -> bool:
                 paths.append(resolved)
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     _log_startup(f"Requesting UAC; executable={sys.executable}; cwd={ROOT_DIR}; PYTHONPATH={os.environ['PYTHONPATH']}")
-    params=subprocess.list2cmdline(["-m","logsentinel.gui",*sys.argv[1:]])
     try:
         executable=Path(sys.executable)
         windowed=executable.with_name("pythonw.exe")
         if executable.name.lower()=="python.exe" and windowed.is_file(): executable=windowed
+        params=subprocess.list2cmdline(["-c",ELEVATED_BOOTSTRAP,*sys.argv[1:]])
+        _log_startup(f"Launching elevated executable={executable}; parameters={params}")
         shell=ctypes.windll.shell32.ShellExecuteW
         shell.argtypes=(ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_int)
         shell.restype=ctypes.c_void_p
