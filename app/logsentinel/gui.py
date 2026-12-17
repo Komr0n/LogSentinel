@@ -28,7 +28,10 @@ def log(message):
             stream.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {message}\n")
     except OSError:
         pass
-log(f"Elevated bootstrap entered; executable={sys.executable}; cwd={pathlib.Path.cwd()}; argv={sys.argv!r}")
+project_app = pathlib.Path.cwd() / "app"
+if project_app.is_dir():
+    sys.path.insert(0, str(project_app.resolve()))
+log(f"Elevated bootstrap entered; executable={sys.executable}; cwd={pathlib.Path.cwd()}; app={project_app}; app_exists={project_app.is_dir()}; sys.path={sys.path!r}; argv={sys.argv!r}")
 sys.argv = ["logsentinel.gui", *sys.argv[1:]]
 try:
     runpy.run_module("logsentinel.gui", run_name="__main__")
