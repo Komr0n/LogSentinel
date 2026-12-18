@@ -9,17 +9,19 @@ from .engine import analyze
 from .store import Store
 from .windows_collector import collect_windows_security, collect_windows_system
 from .collectors import collect_linux_journal
+from .paths import default_database_path
 
 def main():
     p=argparse.ArgumentParser(prog="logsentinel",description="Analyze local security logs")
     p.add_argument("--version",action="version",version=f"LogSentinel {__version__}")
-    p.add_argument("--database",default="logsentinel.db",help="SQLite database path (default: ./logsentinel.db)")
+    p.add_argument("--database",default=str(default_database_path()),help="SQLite database path (default: shared user data database)")
     p.add_argument("--config",default="config/config.toml",help="TOML rules configuration")
     sub=p.add_subparsers(dest="command",required=True)
-    scan=sub.add_parser("scan",help="Analyze a local security log"); source=scan.add_mutually_exclusive_group(required=True); source.add_argument("--file"); source.add_argument("--source",choices=["linux-auth","linux-journal","windows-security","windows-system"]); scan.add_argument("--engine",choices=["auto","rust","python"],default="auto"); scan.add_argument("--batch-size",type=int,default=2000,help="Events per analysis batch")
-    al=sub.add_parser("alerts",help="View stored alerts"); al.add_argument("action",choices=["list","show"],nargs="?",default="list"); al.add_argument("alert_id",nargs="?"); al.add_argument("--severity"); al.add_argument("--username"); al.add_argument("--ip"); al.add_argument("--since"); al.add_argument("--until")
+    scan=sub.add_parser("scan",help="Analyze a local security log"); source=scan.add_mutually_exclusive_group(required=True); source.add_argument("--file"); source.add_argument("--source",choices=["linux-auth","linux-journal","windows-security","windows-system"]); scan.add_argument("--engine",choices=["auto","rust","python"],default="auto"); scan.add_argument("--batch-size",type=int,default=2000,help="Events per analysis batch"); scan.add_argument("--since",help="Only events at or after this ISO-8601 time"); scan.add_argument("--until",help="Only events before this ISO-8601 time"); scan.add_argument("--progress",action="store_true",help=argparse.SUPPRESS)
+    al=sub.add_parser("alerts",help="View and update stored alerts"); al.add_argument("action",choices=["list","show","update"],nargs="?",default="list"); al.add_argument("alert_id",nargs="?"); al.add_argument("--severity"); al.add_argument("--username"); al.add_argument("--ip"); al.add_argument("--since"); al.add_argument("--until"); al.add_argument("--status",choices=["open","reviewed","ignored"])
     sub.add_parser("stats",help="Show local database statistics")
     ex=sub.add_parser("export",help="Export alerts as JSON or CSV"); ex.add_argument("--format",choices=["json","csv"],required=True); ex.add_argument("--output",required=True)
+    db=sub.add_parser("db",help="Maintain the local database"); db.add_argument("action",choices=["backup","prune"]); db.add_argument("--output",help="Backup output path"); db.add_argument("--older-than-days",type=int,help="Remove events older than this many days"); db.add_argument("--backup",help="Create a backup before pruning")
     sub.add_parser("rules-validate",help="Validate the TOML rule settings")
     args=p.parse_args(); store=Store(args.database)
     scan_id=None; processed=0; generated=0; scan_success=False
@@ -32,27 +34,33 @@ def main():
                 with config_path.open("rb") as cf: settings.update(tomllib.load(cf).get("auth",{}))
             if type(settings["threshold"]) is not int or settings["threshold"]<1 or type(settings["window_seconds"]) is not int or settings["window_seconds"]<1: raise ValueError("auth threshold and window_seconds must be positive integers")
             if args.batch_size<1: raise ValueError("batch-size must be a positive integer")
+            start=_parse_bound(args.since); end=_parse_bound(args.until)
+            if start and end and start>=end: raise ValueError("--since must be earlier than --until")
             if args.file: source_events=_file_events(args.file)
             elif args.source=="linux-auth":
                 source_path=next((f for f in (Path("/var/log/auth.log"),Path("/var/log/secure")) if f.is_file()),None)
                 if source_path is None: raise OSError("No readable /var/log/auth.log or /var/log/secure found")
                 source_events=_file_events(str(source_path))
-            elif args.source=="linux-journal": source_events=collect_linux_journal()
-            elif args.source=="windows-security": source_events=collect_windows_security()
-            else: source_events=collect_windows_system()
+            elif args.source=="linux-journal": source_events=collect_linux_journal(args.since,args.until)
+            elif args.source=="windows-security": source_events=collect_windows_security(args.since,args.until)
+            else: source_events=collect_windows_system(args.since,args.until)
 
             processed=0; inserted=0; bad=0; generated=0; carry=[]; batch=[]; targeted=defaultdict(dict); seen_correlation_groups=set(); shown_alerts=[]
             for event in source_events:
                 if event is None: bad+=1; continue
+                stamp=_parse_bound(event.timestamp)
+                if start and stamp<start or end and stamp>=end: continue
                 batch.append(event)
                 if len(batch)>=args.batch_size:
                     count,new_alerts,carry=_process_batch(batch,carry,store,args.engine,settings,targeted,seen_correlation_groups)
                     processed+=len(batch); inserted+=count; generated+=len(new_alerts)
+                    if args.progress: print(f"PROGRESS {processed}",file=sys.stderr,flush=True)
                     shown_alerts.extend(new_alerts[:max(0,20-len(shown_alerts))])
                     batch=[]
             if batch:
                 count,new_alerts,carry=_process_batch(batch,carry,store,args.engine,settings,targeted,seen_correlation_groups)
                 processed+=len(batch); inserted+=count; generated+=len(new_alerts)
+                if args.progress: print(f"PROGRESS {processed}",file=sys.stderr,flush=True)
                 shown_alerts.extend(new_alerts[:max(0,20-len(shown_alerts))])
             for representatives in targeted.values():
                 if len(representatives)<3: continue
@@ -63,12 +71,17 @@ def main():
             print(f"Распознано событий: {processed}; новых сохранено: {inserted}; некорректных строк пропущено: {bad}")
             print(f"Сигналов обнаружено: {generated}")
             if args.source=="windows-security" and processed==0:
-                print("В Security журнале не найдено событий 4624/4625. Проверьте аудит Logon: auditpol /get /subcategory:\"Logon\".")
+                print("В Security журнале не найдено подходящих событий в заданном диапазоне. Проверьте доступ и при необходимости аудит Logon: auditpol /get /subcategory:\"Logon\".")
             for alert in shown_alerts: print(f"[{alert['severity'].upper()}] {alert['rule_id']} {alert['title']}")
             if generated>len(shown_alerts): print(f"Ещё сигналов: {generated-len(shown_alerts)} (полный список: alerts list)")
             scan_success=True
             return 0
         if args.command=="alerts":
+            if args.action=="update":
+                if not args.alert_id or not args.status: raise ValueError("alerts update requires ALERT_ID and --status")
+                if not store.set_alert_status(args.alert_id,args.status): raise ValueError("alert not found")
+                print(f"Сигнал обновлён: {args.status}")
+                return 0
             if args.action=="show":
                 if not args.alert_id: raise ValueError("alerts show requires an alert ID")
                 rows=store.alerts()
@@ -76,7 +89,7 @@ def main():
                 if not data: print("Сигнал не найден.")
                 else: print(json.dumps(data[0],ensure_ascii=False,indent=2))
                 return 0
-            data=store.alerts(args.severity,args.username,args.ip,args.since,args.until)
+            data=store.alerts(args.severity,args.username,args.ip,args.since,args.until,args.status)
             if not data: print("Сигналов нет.")
             for a in data: print(f"[{a['severity'].upper()}] {a['rule_id']} {a['title']} — {a['created_at']}")
         elif args.command=="stats": print(json.dumps(store.stats(),ensure_ascii=False,indent=2))
@@ -92,6 +105,17 @@ def main():
                 with target.open("w",encoding="utf-8-sig",newline="") as f:
                     w=csv.DictWriter(f,fieldnames=data[0].keys() if data else ["alert_uid","rule_id","title","severity","confidence","description","created_at","status"]); w.writeheader(); w.writerows(data)
             print(f"Экспортировано сигналов: {len(data)}")
+        elif args.command=="db":
+            if args.action=="backup":
+                if not args.output: raise ValueError("db backup requires --output")
+                if Path(args.output).expanduser().resolve()==Path(args.database).expanduser().resolve(): raise ValueError("backup path must differ from database path")
+                store.backup(args.output); print(f"Резервная копия создана: {args.output}")
+            else:
+                if not args.older_than_days or not args.backup: raise ValueError("db prune requires --older-than-days and --backup")
+                if Path(args.backup).expanduser().resolve()==Path(args.database).expanduser().resolve(): raise ValueError("backup path must differ from database path")
+                store.backup(args.backup)
+                result=store.prune_older_than(args.older_than_days)
+                print(f"Резервная копия: {args.backup}; удалено событий: {result['events']}; сигналов: {result['alerts']}; запусков: {result['scan_runs']}; граница UTC: {result['cutoff']}")
     except (OSError,ValueError,RuntimeError,KeyError) as exc:
         print(f"Ошибка: {exc}",file=sys.stderr); return 2
     finally:
@@ -100,6 +124,14 @@ def main():
     return 0
 def _file_events(path):
     for _,event in read_events(path): yield event
+
+def _parse_bound(value):
+    if not value: return None
+    try:
+        parsed=datetime.fromisoformat(value.replace("Z","+00:00"))
+    except ValueError as exc: raise ValueError(f"invalid ISO-8601 time: {value}") from exc
+    if parsed.tzinfo is None: raise ValueError("time must include a UTC offset, for example Z")
+    return parsed
 
 def _process_batch(batch,carry,store,engine,settings,targeted,seen_correlation_groups):
     threshold=settings["threshold"]; window=settings["window_seconds"]

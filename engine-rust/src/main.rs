@@ -11,6 +11,8 @@ struct Event {
     source: Option<String>,
     username: Option<String>,
     source_ip: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 #[derive(Debug, Serialize)]
 struct Alert {
@@ -104,6 +106,39 @@ fn analyze(events: &[Event], threshold: usize, window: i64) -> Vec<Alert> {
                 vec![e.event_id.clone()],
                 &e.timestamp,
             );
+        }
+        if e.source.as_deref() == Some("windows_security")
+            && e.event_type == "authentication_success"
+            && e.message
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("logon_type=10")
+        {
+            emit(&mut out,&mut seen,"WIN-003","Remote interactive Windows logon","medium","low","Event 4624 reports a RemoteInteractive (type 10) logon. Verify the account, source address, and whether remote desktop access was expected.",vec![e.event_id.clone()],&e.timestamp);
+        }
+        let windows_rule = match e.event_type.as_str() {
+            "account_created" | "account_deleted" => Some(("WIN-004","Windows account changed","medium","low","A Windows account was created or deleted. Verify the actor and target account.")),
+            "group_member_added" | "group_member_removed" => Some(("WIN-005","Windows group membership changed","medium","low","A security group membership changed. Verify the actor, group, and affected account.")),
+            "security_log_cleared" => Some(("WIN-006","Windows Security log cleared","high","medium","Event 1102 indicates that the Security audit log was cleared. Confirm who performed the action and why.")),
+            "special_privilege_assigned" => Some(("WIN-007","Special privileges assigned","medium","low","Event 4672 reports special privileges for a new logon. Check the account and logon context.")),
+            "service_installed" => Some(("WIN-008","Windows service installed","medium","low","Event 4697 reports a service installation. Verify the service name and installing account.")),
+            _ => None,
+        };
+        if e.source.as_deref() == Some("windows_security") {
+            if let Some((rule, title, severity, confidence, description)) = windows_rule {
+                emit(
+                    &mut out,
+                    &mut seen,
+                    rule,
+                    title,
+                    severity,
+                    confidence,
+                    description,
+                    vec![e.event_id.clone()],
+                    &e.timestamp,
+                );
+            }
         }
         if e.event_type == "security_configuration_change" {
             emit(&mut out,&mut seen,"SYS-001","Security configuration change","medium","low","A log entry indicates a security configuration change; verify that it was authorized.",vec![e.event_id.clone()],&e.timestamp);
@@ -259,6 +294,7 @@ mod tests {
             source: Some("linux_auth".into()),
             username: Some("admin".into()),
             source_ip: Some("192.0.2.1".into()),
+            message: None,
         }
     }
     #[test]
@@ -293,5 +329,19 @@ mod tests {
         assert!(analyze(&[event], 5, 300)
             .iter()
             .any(|alert| alert.rule_id == "WIN-001"));
+    }
+    #[test]
+    fn emits_extended_windows_security_rules() {
+        let mut remote = ev("remote", 0, 0, "authentication_success");
+        remote.source = Some("windows_security".into());
+        remote.message = Some("Windows Security event 4624; logon_type=10".into());
+        let mut cleared = ev("cleared", 0, 1, "security_log_cleared");
+        cleared.source = Some("windows_security".into());
+        let rules = analyze(&[remote, cleared], 5, 300)
+            .into_iter()
+            .map(|a| a.rule_id)
+            .collect::<HashSet<_>>();
+        assert!(rules.contains("WIN-003"));
+        assert!(rules.contains("WIN-006"));
     }
 }

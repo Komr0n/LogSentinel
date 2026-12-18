@@ -6,10 +6,13 @@ import tempfile
 from datetime import datetime, timezone
 from .events import Event, MAX_LINE_LENGTH, parse_line
 
-def collect_linux_journal():
+def collect_linux_journal(since=None,until=None):
     """Yield normalized events from journalctl JSON output without shell expansion."""
     with tempfile.TemporaryFile(mode="w+t",encoding="utf-8") as errors:
-        try: proc=subprocess.Popen(["journalctl","--output=json","--no-pager","--all"],text=True,stdout=subprocess.PIPE,stderr=errors)
+        command=["journalctl","--output=json","--no-pager","--all"]
+        if since: command.extend(["--since",since])
+        if until: command.extend(["--until",until])
+        try: proc=subprocess.Popen(command,text=True,stdout=subprocess.PIPE,stderr=errors)
         except OSError as exc: raise RuntimeError("journalctl is unavailable") from exc
         assert proc.stdout is not None
         for line in proc.stdout:

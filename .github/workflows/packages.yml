@@ -1,0 +1,58 @@
+name: desktop packages
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyinstaller==6.22.3
+      - name: Build Windows GUI, CLI, and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --uac-admin --name LogSentinel --paths app --distpath dist/gui --specpath build/spec packaging/gui_entry.py
+          pyinstaller --noconfirm --clean --onedir --name logsentinel --paths app --distpath dist/cli --specpath build/spec packaging/cli_entry.py
+          New-Item -ItemType Directory -Force dist/package/cli, dist/package/config, dist/installer | Out-Null
+          Copy-Item dist/gui/LogSentinel/* dist/package -Recurse -Force
+          Copy-Item dist/cli/logsentinel/* dist/package/cli -Recurse -Force
+          Copy-Item config/config.toml dist/package/config/config.toml
+          choco install innosetup --yes --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging/LogSentinel.iss
+      - name: Run packaged Windows CLI fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dist/package/cli/logsentinel.exe --database "$env:RUNNER_TEMP\packaged-smoke.db" scan --file tests/fixtures/windows/security.csv --engine python
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogSentinel-Windows-installer
+          path: dist/installer/*.exe
+          if-no-files-found: error
+      - name: Build Linux desktop bundle and Debian package
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pyinstaller --noconfirm --clean --onedir --name LogSentinel --paths app --distpath dist/gui --specpath build/spec packaging/gui_entry.py
+          pyinstaller --noconfirm --clean --onedir --name logsentinel --paths app --distpath dist/cli --specpath build/spec packaging/cli_entry.py
+          LOGSENTINEL_DATABASE="$RUNNER_TEMP/packaged-smoke.db" xvfb-run -a dist/gui/LogSentinel/LogSentinel --smoke-test
+          dist/cli/logsentinel --database "$RUNNER_TEMP/packaged-cli-smoke.db" scan --file tests/fixtures/windows/security.csv --engine python
+          bash packaging/build-deb.sh 0.1.0
+      - name: Upload Debian package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogSentinel-Linux-deb
+          path: dist/*.deb
+          if-no-files-found: error

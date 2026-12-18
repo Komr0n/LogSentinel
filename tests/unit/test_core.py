@@ -12,6 +12,8 @@ from logsentinel.cli import _process_batch
 from logsentinel.windows_collector import collect_windows_security, collect_windows_system
 from logsentinel.collectors import parse_journal_record
 from logsentinel.gui import available_sources
+from logsentinel.paths import default_database_path, set_default_database_path
+from logsentinel.cli import _parse_bound
 
 class ParserTests(unittest.TestCase):
     def test_failure_is_normalized_and_ip_validated(self):
@@ -33,6 +35,11 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(event.source,"windows_security")
         self.assertEqual(event.source_ip,"192.0.2.8")
         self.assertEqual(event.event_type,"authentication_failure")
+    def test_windows_csv_maps_log_clear_and_logon_type(self):
+        cleared=parse_windows_csv_row({"TimeCreated":"2026-12-15T10:00:00Z","EventID":"1102","SubjectUserName":"admin"})
+        rdp=parse_windows_csv_row({"TimeCreated":"2026-12-15T10:00:00Z","EventID":"4624","TargetUserName":"demo","LogonType":"10"})
+        self.assertEqual(cleared.event_type,"security_log_cleared")
+        self.assertIn("logon_type=10",rdp.message)
 
 class DetectionTests(unittest.TestCase):
     def make(self, minute, second, kind, user="admin", ip="192.0.2.1"):
@@ -53,6 +60,12 @@ class DetectionTests(unittest.TestCase):
         from dataclasses import replace
         event=replace(event,source="windows_security")
         self.assertIn("WIN-001",{a["rule_id"] for a in analyze([event])})
+    def test_windows_security_log_clear_and_remote_logon_rules(self):
+        from dataclasses import replace
+        login=replace(self.make(0,0,"authentication_success"),source="windows_security",message="Windows Security event 4624; logon_type=10")
+        cleared=replace(login,event_id="cleared",event_type="security_log_cleared",message="Windows Security event 1102")
+        rules={a["rule_id"] for a in analyze([login,cleared])}
+        self.assertIn("WIN-003",rules); self.assertIn("WIN-006",rules)
     def test_failures_from_different_ips_do_not_combine(self):
         events=[self.make(0,i,"authentication_failure",ip=f"192.0.2.{i+1}") for i in range(5)]
         self.assertNotIn("AUTH-001",{a["rule_id"] for a in analyze(events)})
@@ -103,6 +116,17 @@ class GuiPlatformTests(unittest.TestCase):
         self.assertTrue(all(source.startswith("windows-") for source in windows))
         self.assertIn("linux-auth",linux); self.assertIn("linux-journal",linux)
         self.assertTrue(all(source.startswith("linux-") for source in linux))
+    def test_shared_database_override_is_persisted_for_cli_and_gui(self):
+        import os
+        with tempfile.TemporaryDirectory() as td, patch("logsentinel.paths.data_directory",return_value=Path(td)), patch.dict(os.environ,{"LOGSENTINEL_DATABASE":""}):
+            selected=Path(td)/"custom"/"shared.sqlite3"
+            self.assertEqual(set_default_database_path(selected),selected.resolve())
+            self.assertEqual(default_database_path(),selected.resolve())
+
+class DateRangeTests(unittest.TestCase):
+    def test_iso_bounds_require_timezone_and_normalize_offsets(self):
+        self.assertEqual(_parse_bound("2026-12-15T10:00:00+02:00").isoformat(),"2026-12-15T10:00:00+02:00")
+        with self.assertRaises(ValueError): _parse_bound("2026-12-15T10:00:00")
 
 class StoreTests(unittest.TestCase):
     def test_event_import_is_idempotent(self):
@@ -114,6 +138,20 @@ class StoreTests(unittest.TestCase):
             db.add_alerts([alert]); db.add_alerts([alert])
             self.assertEqual(len(db.alerts()),1)
             self.assertEqual(db.alerts()[0]["related_event_ids"],[event.event_id])
+            db.close()
+    def test_alert_status_filter_backup_and_prune(self):
+        event=parse_line("Dec 15 10:00:00 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2",2000)
+        with tempfile.TemporaryDirectory() as td:
+            db=Store(str(Path(td)/"events.db")); db.add_events([event])
+            alert={"alert_id":"x","rule_id":"AUTH-001","title":"test","severity":"high","confidence":"medium","description":"test","created_at":event.timestamp,"related_event_ids":[event.event_id]}
+            db.add_alerts([alert]); uid=db.alerts()[0]["alert_uid"]
+            self.assertTrue(db.set_alert_status(uid,"reviewed"))
+            self.assertEqual(db.recent_alerts(status="reviewed")[0]["status"],"reviewed")
+            self.assertEqual(len(db.recent_alerts(since="1999-01-01T00:00:00Z",until="2001-01-01T00:00:00Z")),1)
+            db.backup(Path(td)/"backup.db")
+            copied=Store(str(Path(td)/"backup.db")); self.assertEqual(copied.stats()["events"],1); copied.close()
+            result=db.prune_older_than(1)
+            self.assertEqual(result["events"],1); self.assertEqual(db.stats()["alerts"],0)
             db.close()
 
 if __name__=="__main__": unittest.main()

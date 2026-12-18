@@ -20,6 +20,7 @@ _SECURITY_CHANGE = re.compile(r"(?i)(CONFIG_CHANGE|security (?:configuration|pol
 _WIN_IP = re.compile(r"(?im)^\s*Source Network Address:\s*(\S+)")
 _WIN_ACCOUNT = re.compile(r"(?im)^\s*Account Name:\s*(\S+)")
 _MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+_WINDOWS_EVENT_TYPES = {4624:"authentication_success",4625:"authentication_failure",4672:"special_privilege_assigned",4720:"account_created",4726:"account_deleted",4732:"group_member_added",4733:"group_member_removed",1102:"security_log_cleared",4697:"service_installed"}
 
 @dataclass(frozen=True)
 class Event:
@@ -89,7 +90,7 @@ def parse_windows_csv_row(row: dict[str,str]) -> Event | None:
     normalized={str(k or "").strip().lstrip("\ufeff").lower():str(v or "").strip() for k,v in row.items() if k}
     try: code=int(normalized.get("eventid") or normalized.get("id") or 0)
     except ValueError: return None
-    if code not in (4624,4625): return None
+    if code not in _WINDOWS_EVENT_TYPES: return None
     raw_stamp=normalized.get("timecreated") or normalized.get("timecreatedutc") or normalized.get("time")
     if not raw_stamp: return None
     stamp=None
@@ -101,7 +102,7 @@ def parse_windows_csv_row(row: dict[str,str]) -> Event | None:
     if stamp is None: return None
     stamp=stamp.astimezone(timezone.utc).isoformat().replace("+00:00","Z")
     message=normalized.get("message","")
-    username=normalized.get("targetusername") or normalized.get("username")
+    username=normalized.get("targetusername") or normalized.get("username") or normalized.get("subjectusername")
     source_ip=normalized.get("ipaddress") or normalized.get("sourceip")
     if not username and message:
         accounts=_WIN_ACCOUNT.findall(message)
@@ -113,11 +114,16 @@ def parse_windows_csv_row(row: dict[str,str]) -> Event | None:
     if source_ip:
         try: source_ip=str(ipaddress.ip_address(source_ip))
         except ValueError: source_ip=None
-    kind="authentication_failure" if code==4625 else "authentication_success"
+    kind=_WINDOWS_EVENT_TYPES[code]
     host=normalized.get("machine name") or normalized.get("machine") or normalized.get("computer") or None
     record_id=normalized.get("recordid") or ""
     uid=hashlib.sha256(f"windows-csv|{record_id}|{stamp}|{code}|{username}|{source_ip}".encode()).hexdigest()
-    return Event(uid,stamp,"windows_security",kind,username,source_ip,host,f"Windows Security event {code}","warning" if code==4625 else "info")
+    extras=[]
+    for key,label in (("logontype","logon_type"),("subjectusername","subject"),("targetusername","target"),("groupname","group"),("servicename","service")):
+        if normalized.get(key): extras.append(f"{label}={normalized[key][:128]}")
+    message=f"Windows Security event {code}"+("; "+"; ".join(extras) if extras else "")
+    severity="warning" if code in (4625,1102,4720,4726,4732,4733,4697) else "info"
+    return Event(uid,stamp,"windows_security",kind,username,source_ip,host,message,severity)
 
 def read_events(path: str) -> Iterator[tuple[int, Event | None]]:
     if path.lower().endswith(".csv"):
@@ -125,7 +131,7 @@ def read_events(path: str) -> Iterator[tuple[int, Event | None]]:
             for n,row in enumerate(csv.DictReader(stream),2):
                 try: code=int(str(row.get("EventID") or row.get("Id") or "0").strip())
                 except (ValueError,AttributeError): code=0
-                if code not in (0,4624,4625): continue
+                if code not in (0,*_WINDOWS_EVENT_TYPES): continue
                 yield n,parse_windows_csv_row(row)
         return
     parser=parse_jsonl_line if path.lower().endswith((".jsonl",".ndjson")) else parse_line

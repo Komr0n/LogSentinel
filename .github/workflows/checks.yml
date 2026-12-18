@@ -12,6 +12,21 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s tests -v
+      - name: Install virtual display for Tk smoke test
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: GUI startup smoke test
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m logsentinel.gui --smoke-test
+        env:
+          PYTHONPATH: app
+          LOGSENTINEL_DATABASE: ${{ runner.temp }}/logsentinel-gui-smoke.db
+      - name: GUI startup smoke test
+        if: runner.os == 'Windows'
+        run: python -m logsentinel.gui --smoke-test
+        env:
+          PYTHONPATH: app
+          LOGSENTINEL_DATABASE: ${{ runner.temp }}/logsentinel-gui-smoke.db
   rust:
     runs-on: ubuntu-latest
     steps:
